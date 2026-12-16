@@ -62,44 +62,95 @@ check(){
     echo "Session: $XDG_SESSION_TYPE. Expect x11 and x11vnc on 5900 after reboot."
     echo "8093 needs the web application running separately."
 }
+mode=full
 case ${1:-} in
+    --network-only) mode=network;;
     --no-sleep) disable_sleep; exit;;
     --check) check; exit;;
     '') ;;
-    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep]";;
+    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only]";;
 esac
 exec </dev/tty
 trap 'echo "Stopped at line $LINENO. Earlier changes may remain." >&2' ERR
-[[ -f $conf ]] || die "GDM configuration missing"
+stage_network(){
+    local stamp backup
+    stamp=$(date +%Y%m%d-%H%M%S)
+    backup="before-static-$stamp"
+    sudo nmcli connection clone uuid "$uuid" "$backup"
+    sudo nmcli connection modify "$backup" connection.autoconnect no
+    echo "Restore previous network with sudo nmcli connection up '$backup'"
+    sudo nmcli connection modify uuid "$uuid" ipv4.method manual ipv4.addresses "$addr" \
+        ipv4.gateway "$gw" ipv4.dns "$dns" connection.autoconnect yes
+    echo "Saved settings for $dev. Reboot or reconnect locally to apply."
+}
 ip -br -4 addr
 nmcli -f NAME,UUID,DEVICE connection show --active
-read -rp "New computer name (Enter keeps current): " name
-[[ -z $name || $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "Invalid hostname"
-read -rp "One trusted viewer PC private IPv4 address (also gets 8093 access): " viewer
-read -rp "Ethernet device for static IPv4 (Enter keeps current networking): " dev
-addr= gw= dns=
+viewer=
+if [[ $mode == full ]]; then
+    [[ -f $conf ]] || die "GDM configuration missing"
+    read -rp "New computer name (Enter keeps current): " name
+    [[ -z $name || $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "Invalid hostname"
+    read -rp "Trusted viewer PC private IPv4 (not this Ubuntu PC, also gets 8093 access): " viewer
+    [[ -n $viewer ]] || die "Viewer address required"
+fi
+read -rp "Active Ethernet DEVICE from above (Enter keeps current networking): " dev
+local_ip= mask= gw= dns=
 if [[ -n $dev ]]; then
     [[ $dev =~ ^[a-zA-Z0-9_.-]+$ && $(nmcli -g GENERAL.TYPE device show "$dev") == ethernet ]] || die "Select active Ethernet"
-    uuid=$(nmcli -g GENERAL.CON-UUID device show "$dev")
+    uuid=$(nmcli -t -f UUID,DEVICE connection show --active | awk -F: -v d="$dev" '$2 == d {print $1}')
     [[ $uuid =~ ^[a-fA-F0-9-]{36}$ ]] || die "No active profile"
-    read -rp "Unused host IPv4 with prefix (e.g. 192.168.1.50/24): " addr
-    read -rp "Gateway IPv4: " gw
-    read -rp "DNS IPv4: " dns
+    [[ $(LC_ALL=C nmcli -g ipv4.never-default connection show uuid "$uuid") != yes ]] || die "This profile forbids a default gateway. Select the primary Ethernet device."
+    read -rp "Local IPv4 for this Ubuntu PC (e.g. 192.168.1.223): " local_ip
+    read -rp "Subnet mask or prefix (e.g. 255.255.255.0, 24 or /24): " mask
+    read -rp "Default gateway IPv4 (e.g. 192.168.1.1): " gw
+    read -rp "DNS server IPv4 (Enter uses gateway if it provides DNS): " dns
+    dns=${dns:-$gw}
+elif [[ $mode == network ]]; then
+    echo "Network unchanged."
+    exit 0
 fi
-python3 - "$viewer" "$addr" "$gw" "$dns" <<'PY'
+addr=$(python3 - "$viewer" "$dev" "$local_ip" "$mask" "$gw" "$dns" <<'PY'
 import ipaddress as ip, sys
-v,a,g,d=sys.argv[1:]
-v=ip.IPv4Address(v)
-if not any(v in ip.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):
-    sys.exit("Use a private LAN viewer address.")
-if a:
-    h=ip.IPv4Interface(a)
-    net=h.network
-    gateway=ip.IPv4Address(g)
-    ip.IPv4Address(d)
-    if gateway not in net or h.ip in (v,gateway) or any(x in (net.network_address,net.broadcast_address) for x in (gateway,h.ip)):
-        sys.exit("Invalid host or gateway.")
+viewer,device,host,mask,gateway,dns=sys.argv[1:]
+def parse(value,label):
+    try:
+        addr=ip.IPv4Address(value)
+    except ValueError:
+        sys.exit("Invalid IPv4 address for "+label)
+    if addr.is_unspecified or addr.is_multicast or addr.is_reserved or addr.is_loopback:
+        sys.exit("Use a unicast LAN address for "+label)
+    return addr
+v=None
+if viewer:
+    v=parse(viewer,"viewer")
+    if not any(v in ip.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')):
+        sys.exit("Use a private LAN viewer address.")
+if device:
+    h=parse(host,"local IP")
+    g=parse(gateway,"gateway")
+    parse(dns,"DNS")
+    prefix=mask[1:] if mask.startswith("/") else mask
+    try:
+        net=ip.IPv4Network((h,prefix),strict=False)
+    except ValueError:
+        sys.exit("Invalid subnet. Use 255.255.255.0 or /24, for example.")
+    if mask not in (str(net.netmask),str(net.prefixlen),"/"+str(net.prefixlen)):
+        sys.exit("Enter a contiguous subnet mask or prefix.")
+    if g not in net or h in (v,g) or any(x in (net.network_address,net.broadcast_address) for x in (h,g)):
+        sys.exit("Use distinct usable local and gateway addresses in the same subnet. Local IP must differ from viewer IP.")
+    print(f"{h}/{net.prefixlen}")
 PY
+)
+if [[ -n $dev ]]; then
+    echo "Device: $dev   Local IP: $addr   Subnet: $mask   Gateway: $gw   DNS: $dns"
+    echo "Confirm the address is reserved for this PC. Changing IP can disconnect remote sessions."
+fi
+if [[ $mode == network ]]; then
+    read -rp "Type APPLY to save Ethernet settings only: " ok
+    [[ $ok == APPLY ]] || exit 0
+    stage_network
+    exit 0
+fi
 sudo -v
 sudo apt-get update
 sudo apt-get install -y x11vnc ufw systemd-timesyncd
@@ -109,7 +160,7 @@ echo "Will auto-login $me, disable idle locking and system-wide sleep (AC and ba
 echo "disable GNOME VNC if present, and enable UFW. Existing firewall rules remain."
 echo "Other inbound services including SSH may be blocked. Use a physically secure PC."
 echo "VNC is unencrypted. Use an isolated trusted network. Viewer: $viewer"
-echo "Hostname: ${name:-unchanged}. Static IP: ${addr:-unchanged} $gw $dns"
+echo "Hostname: ${name:-unchanged}. Static IP: ${addr:-unchanged}"
 read -rp "Also allow SSH TCP 22 from this viewer? [y/N] " ssh
 read -rp "Type APPLY to continue: " ok
 [[ $ok == APPLY ]] || exit 0
@@ -176,13 +227,7 @@ WantedBy=graphical-session.target
 EOF
 systemctl --user daemon-reload
 systemctl --user enable "$unit"
-if [[ -n $dev ]]; then
-    backup="before-static-$stamp"
-    sudo nmcli connection clone uuid "$uuid" "$backup"
-    sudo nmcli connection modify "$backup" connection.autoconnect no
-    echo "Restore previous network with sudo nmcli connection up '$backup'"
-    sudo nmcli connection modify uuid "$uuid" ipv4.method manual ipv4.addresses "$addr" ipv4.gateway "$gw" ipv4.dns "$dns" connection.autoconnect yes
-fi
+if [[ -n $dev ]]; then stage_network; fi
 echo "Settings staged. Reboot to apply, then run bash ubuntu-setup.sh --check."
 read -rp "Reboot now? [y/N] " answer
 if [[ $answer == [yY] ]]; then sudo systemctl reboot; fi
