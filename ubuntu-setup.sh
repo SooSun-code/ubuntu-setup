@@ -9,10 +9,31 @@ die(){ echo "$*" >&2; exit 1; }
 me=$(id -un)
 conf=/etc/gdm3/custom.conf
 unit=local-desktop-vnc.service
+sleep_file=/etc/systemd/sleep.conf.d/99-ubuntu-setup-awake.conf
+sleep_policy(){
+    printf '%s\n' '[Sleep]' AllowSuspend=no AllowHibernation=no AllowHybridSleep=no AllowSuspendThenHibernate=no
+}
+check_sleep(){
+    if sleep_policy | sudo cmp -s - "$sleep_file"; then
+        echo "No-sleep configuration verified in $sleep_file"
+    else
+        echo "No-sleep configuration missing or different in $sleep_file" >&2
+        return 1
+    fi
+}
+disable_sleep(){
+    echo "Disabling system-wide sleep and hibernation, including manual sleep and battery use."
+    sudo -v
+    sudo mkdir -p /etc/systemd/sleep.conf.d
+    sleep_policy | sudo tee "$sleep_file" >/dev/null
+    sudo chmod 0644 "$sleep_file"
+    check_sleep
+}
 check(){
     hostnamectl
     ip -br address
     timedatectl status
+    check_sleep || true
     sudo ufw status verbose
     systemctl --user status "$unit" --no-pager || true
     sudo ss -ltnp '( sport = :5900 or sport = :8093 )'
@@ -20,9 +41,10 @@ check(){
     echo "8093 needs the web application running separately."
 }
 case ${1:-} in
+    --no-sleep) disable_sleep; exit;;
     --check) check; exit;;
     '') ;;
-    *) die "Usage: bash ubuntu-setup.sh [--check]";;
+    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep]";;
 esac
 exec </dev/tty
 trap 'echo "Stopped at line $LINENO. Earlier changes may remain." >&2' ERR
@@ -61,7 +83,7 @@ sudo apt-get update
 sudo apt-get install -y x11vnc ufw systemd-timesyncd
 sudo ufw status verbose
 sudo ss -ltnp
-echo "Will auto-login $me, disable idle locking and AC suspend, switch to Xorg,"
+echo "Will auto-login $me, disable idle locking and system-wide sleep (AC and battery), switch to Xorg,"
 echo "disable GNOME VNC if present, and enable UFW. Existing firewall rules remain."
 echo "Other inbound services including SSH may be blocked. Use a physically secure PC."
 echo "VNC is unencrypted. Use an isolated trusted network. Viewer: $viewer"
@@ -109,6 +131,7 @@ gsettings set org.gnome.desktop.session idle-delay 0
 gsettings set org.gnome.desktop.screensaver lock-enabled false
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing
 gsettings set org.gnome.settings-daemon.plugins.power idle-dim false
+disable_sleep
 if gsettings list-keys org.gnome.desktop.remote-desktop.vnc 2>/dev/null | grep -Fx enable >/dev/null; then
     gsettings set org.gnome.desktop.remote-desktop.vnc enable false
 fi
