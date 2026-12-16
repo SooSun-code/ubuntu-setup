@@ -62,13 +62,75 @@ check(){
     echo "Session: $XDG_SESSION_TYPE. Expect x11 and x11vnc on 5900 after reboot."
     echo "8093 needs the web application running separately."
 }
+# The GNOME Sharing master switch is UI state, not a persistent GSettings key.
+# Use the named accessibility action only. Never toggle an already active switch.
+enable_sharing_panel(){
+    if ! /usr/bin/python3 -c 'import pyatspi' 2>/dev/null; then
+        sudo apt-get update || return 1
+        sudo apt-get install -y python3-pyatspi || return 1
+    fi
+    command -v gnome-control-center >/dev/null || return 1
+    LANGUAGE=C gnome-control-center sharing >/dev/null 2>&1 &
+    /usr/bin/python3 - <<'SHARING_PY'
+import os, time, gettext, sys
+import pyatspi as at
+
+labels = {"Sharing", gettext.dgettext("gnome-control-center", "Sharing")}
+roles = {at.ROLE_TOGGLE_BUTTON, at.ROLE_CHECK_BOX}
+if hasattr(at, "ROLE_SWITCH"):
+    roles.add(at.ROLE_SWITCH)
+
+def candidates():
+    for app in at.Registry.getDesktop(0):
+        try:
+            pid = app.get_process_id()
+            if os.path.basename(os.readlink(f"/proc/{pid}/exe")) != "gnome-control-center":
+                continue
+            for window in app:
+                if not window.getState().contains(at.STATE_ACTIVE):
+                    continue
+                todo = [window]
+                while todo:
+                    node = todo.pop()
+                    if node.getRole() in roles and node.name in labels:
+                        state = node.getState()
+                        if state.contains(at.STATE_SHOWING) and state.contains(at.STATE_SENSITIVE):
+                            yield node
+                    todo.extend(child for child in node if child is not None)
+        except (OSError, RuntimeError, AttributeError):
+            continue
+
+time.sleep(1)
+for _ in range(20):
+    switches = list(candidates())
+    if len(switches) == 1:
+        break
+    time.sleep(0.4)
+else:
+    sys.exit("Could not identify a unique Sharing switch in the active Settings window.")
+switch = switches[0]
+if not switch.getState().contains(at.STATE_CHECKED):
+    action = switch.queryAction()
+    if action.nActions != 1 or not action.doAction(0):
+        sys.exit("GNOME did not accept the Sharing switch action.")
+for _ in range(15):
+    time.sleep(0.2)
+    if switch.getState().contains(at.STATE_CHECKED):
+        print("Sharing switch verified ON in the open Settings panel.")
+        print("GNOME may reset it when reopened if no built-in sharing service is active.")
+        break
+else:
+    sys.exit("Could not verify that the Sharing switch turned on.")
+SHARING_PY
+}
 mode=full
 case ${1:-} in
+    --sharing-only) enable_sharing_panel || die "Open Settings > Sharing and turn on the top switch manually."; exit;;
     --network-only) mode=network;;
     --no-sleep) disable_sleep; exit;;
     --check) check; exit;;
     '') ;;
-    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only]";;
+    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only|--sharing-only]";;
 esac
 exec </dev/tty
 trap 'echo "Stopped at line $LINENO. Earlier changes may remain." >&2' ERR
@@ -177,7 +239,7 @@ if [[ $mode == network ]]; then
 fi
 sudo -v
 sudo apt-get update
-sudo apt-get install -y x11vnc ufw systemd-timesyncd
+sudo apt-get install -y x11vnc ufw systemd-timesyncd python3-pyatspi
 sudo ufw status verbose
 sudo ss -ltnp
 echo "Will auto-login $me, disable idle locking and system-wide sleep (AC and battery), switch to Xorg,"
@@ -252,6 +314,7 @@ EOF
 systemctl --user daemon-reload
 systemctl --user enable "$unit"
 if [[ -n $dev ]]; then stage_network; fi
+enable_sharing_panel || echo "Sharing switch unverified. Open Settings > Sharing and check the top switch." >&2
 echo "Settings staged. Reboot to apply, then run bash ubuntu-setup.sh --check."
 read -rp "Reboot now? [y/N] " answer
 if [[ $answer == [yY] ]]; then sudo systemctl reboot; fi
