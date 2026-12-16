@@ -21,19 +21,41 @@ check_sleep(){
         return 1
     fi
 }
+check_display(){
+    echo "GNOME blank-screen delay (expect uint32 0):"
+    gsettings get org.gnome.desktop.session idle-delay
+    echo "GNOME idle dimming (expect false):"
+    gsettings get org.gnome.settings-daemon.plugins.power idle-dim
+    if [[ ${XDG_SESSION_TYPE:-} == x11 ]] && command -v xset >/dev/null; then
+        LC_ALL=C xset q | grep -E 'timeout:|DPMS is|DPMS Extension' || true
+    fi
+}
+keep_display_on(){
+    # Persistent settings for the logged-in GNOME user.
+    gsettings set org.gnome.desktop.session idle-delay 0
+    gsettings set org.gnome.settings-daemon.plugins.power idle-dim false
+    # Also clear independent Xorg timers for the current session.
+    if [[ ${XDG_SESSION_TYPE:-} == x11 ]] && command -v xset >/dev/null; then
+        xset s off || echo "Could not disable Xorg screen saver" >&2
+        xset -dpms || echo "Xorg display power control unavailable" >&2
+    fi
+    check_display
+}
 disable_sleep(){
-    echo "Disabling system-wide sleep and hibernation, including manual sleep and battery use."
+    echo "Disabling GNOME idle blanking, dimming, system-wide sleep and hibernation, including manual sleep and battery use."
     sudo -v
     sudo mkdir -p /etc/systemd/sleep.conf.d
     sleep_policy | sudo tee "$sleep_file" >/dev/null
     sudo chmod 0644 "$sleep_file"
     check_sleep
+    keep_display_on
 }
 check(){
     hostnamectl
     ip -br address
     timedatectl status
     check_sleep || true
+    check_display
     sudo ufw status verbose
     systemctl --user status "$unit" --no-pager || true
     sudo ss -ltnp '( sport = :5900 or sport = :8093 )'
@@ -127,10 +149,8 @@ sudo timedatectl set-timezone Asia/Singapore
 sudo timedatectl set-ntp true
 sudo systemctl restart systemd-timesyncd
 sudo loginctl enable-linger "$me"
-gsettings set org.gnome.desktop.session idle-delay 0
 gsettings set org.gnome.desktop.screensaver lock-enabled false
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing
-gsettings set org.gnome.settings-daemon.plugins.power idle-dim false
 disable_sleep
 if gsettings list-keys org.gnome.desktop.remote-desktop.vnc 2>/dev/null | grep -Fx enable >/dev/null; then
     gsettings set org.gnome.desktop.remote-desktop.vnc enable false
