@@ -194,15 +194,80 @@ RDP_LOGIN
     done
     echo "RDP listener unverified. Check after login with --check and unlock the keyring if needed." >&2
 }
+prepare_vnc_password(){
+    local pw
+    mkdir -p "$HOME/.vnc" "$HOME/.config/systemd/user"
+    pw="$HOME/.vnc/local-desktop.passwd"
+    if [[ ! -s $pw ]]; then
+        echo "Choose a unique random 8-character VNC password and confirm saving."
+        x11vnc -storepasswd "$pw"
+        [[ -s $pw ]] || die "Password was not saved"
+    fi
+    chmod 600 "$pw"
+}
+configure_vnc(){
+if gsettings list-keys org.gnome.desktop.remote-desktop.vnc 2>/dev/null | grep -Fx enable >/dev/null; then
+    gsettings set org.gnome.desktop.remote-desktop.vnc enable false
+fi
+cat > "$HOME/.config/systemd/user/$unit" <<EOF
+[Unit]
+Description=Share the logged-in Xorg desktop
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+
+[Service]
+ExecCondition=/usr/bin/test "\${XDG_SESSION_TYPE}" = x11
+ExecStart=/usr/bin/x11vnc -rfbauth %h/.vnc/local-desktop.passwd -rfbport 5900 -forever -shared -nolookup
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable "$unit"
+sudo ufw allow 5900/tcp
+}
+enable_desktop_sharing(){
+    enable_remote_desktop
+    enable_sharing_panel || echo "Sharing switch not verified. Reopen Settings > Sharing to check it." >&2
+}
+vnc_all(){
+    [[ ${XDG_SESSION_TYPE:-} == x11 ]] || die "Log into Ubuntu on Xorg first. x11vnc requires X11."
+    echo "VNC TCP 5900 will accept all source IPs with the VNC password. Traffic is unencrypted."
+    echo "Use a trusted isolated network. Do not expose 5900 to the Internet."
+    echo "This restarts x11vnc, disconnects current viewers and enables GNOME RDP. Existing RDP firewall rules remain."
+    echo "If UFW is inactive, RDP may also be reachable by anyone on your network."
+    sudo ufw status verbose
+    read -rp "Type APPLY to continue: " ok
+    [[ $ok == APPLY ]] || exit 0
+    sudo apt-get update
+    sudo apt-get install -y x11vnc python3-pyatspi gnome-remote-desktop openssl gir1.2-secret-1
+    prepare_vnc_password
+    configure_vnc
+    systemctl --user import-environment DISPLAY XDG_SESSION_TYPE
+    if [[ -n ${XAUTHORITY:-} ]]; then systemctl --user import-environment XAUTHORITY; fi
+    systemctl --user restart "$unit"
+    enable_desktop_sharing
+    sudo ufw status verbose
+    if systemctl --user is-active --quiet "$unit" && ss -H -ltnp 'sport = :5900' | grep -F x11vnc; then
+        echo "x11vnc is listening. Test from a second PC using the VNC password."
+    else
+        journalctl --user -u "$unit" -n 12 --no-pager || true
+        die "Could not verify x11vnc on TCP 5900."
+    fi
+}
 mode=full
 case ${1:-} in
+    --vnc-all) vnc_all </dev/tty; exit;;
     --remote-desktop-only) mode=rdp;;
     --sharing-only) enable_sharing_panel || die "Open Settings > Sharing and turn on the top switch manually."; exit;;
     --network-only) mode=network;;
     --no-sleep) disable_sleep; exit;;
     --check) check; exit;;
     '') ;;
-    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only|--sharing-only|--remote-desktop-only]";;
+    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only|--sharing-only|--remote-desktop-only|--vnc-all]";;
 esac
 exec </dev/tty
 trap 'echo "Stopped at line $LINENO. Earlier changes may remain." >&2' ERR
@@ -227,7 +292,7 @@ elif [[ $mode == full ]]; then
     [[ -f $conf ]] || die "GDM configuration missing"
     read -rp "New computer name (Enter keeps current): " name
     [[ -z $name || $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "Invalid hostname"
-    read -rp "Trusted viewer PC private IPv4 (not this Ubuntu PC, also gets 8093 access): " viewer
+    read -rp "Trusted PC private IPv4 for RDP and 8093 only (VNC accepts all IPs): " viewer
     [[ -n $viewer ]] || die "Viewer address required"
 fi
 dev= local_ip= mask= gw= dns=
@@ -336,19 +401,12 @@ echo "Will auto-login $me, disable idle locking and system-wide sleep (AC and ba
 echo "disable GNOME VNC if present, and enable UFW. Existing firewall rules remain."
 echo "Other inbound services including SSH may be blocked. Use a physically secure PC."
 echo "GNOME RDP will also be enabled on TCP 3389 for the trusted viewer."
-echo "VNC is unencrypted. Use an isolated trusted network. Viewer: $viewer"
+echo "VNC TCP 5900 accepts all source IPs with a password. Traffic is unencrypted. Use an isolated LAN."
 echo "Hostname: ${name:-unchanged}. Static IP: ${addr:-unchanged}"
 read -rp "Also allow SSH TCP 22 from this viewer? [y/N] " ssh
 read -rp "Type APPLY to continue: " ok
 [[ $ok == APPLY ]] || exit 0
-mkdir -p "$HOME/.vnc" "$HOME/.config/systemd/user"
-pw="$HOME/.vnc/local-desktop.passwd"
-if [[ ! -s $pw ]]; then
-    echo "Choose a unique random 8-character VNC password and confirm saving."
-    x11vnc -storepasswd "$pw"
-    [[ -s $pw ]] || die "Password was not saved"
-fi
-chmod 600 "$pw"
+prepare_vnc_password
 stamp=$(date +%Y%m%d-%H%M%S)
 sudo cp -a "$conf" "$conf.$stamp"
 sudo cp -a /etc/hosts "/etc/hosts.$stamp"
@@ -380,32 +438,12 @@ sudo loginctl enable-linger "$me"
 gsettings set org.gnome.desktop.screensaver lock-enabled false
 gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type nothing
 disable_sleep
-if gsettings list-keys org.gnome.desktop.remote-desktop.vnc 2>/dev/null | grep -Fx enable >/dev/null; then
-    gsettings set org.gnome.desktop.remote-desktop.vnc enable false
-fi
-for port in 5900 8093; do sudo ufw allow from "$viewer" to any port "$port" proto tcp; done
+configure_vnc
+sudo ufw allow from "$viewer" to any port 8093 proto tcp
 if [[ $ssh == [yY] ]]; then sudo ufw allow from "$viewer" to any port 22 proto tcp; fi
 sudo ufw --force enable
-cat > "$HOME/.config/systemd/user/$unit" <<EOF
-[Unit]
-Description=Share the logged-in Xorg desktop
-PartOf=graphical-session.target
-After=graphical-session-pre.target
-
-
-[Service]
-ExecCondition=/usr/bin/test "\${XDG_SESSION_TYPE}" = x11
-ExecStart=/usr/bin/x11vnc -rfbauth %h/.vnc/local-desktop.passwd -rfbport 5900 -allow $viewer -forever -shared -nolookup
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=graphical-session.target
-EOF
-systemctl --user daemon-reload
-systemctl --user enable "$unit"
 if [[ -n $dev ]]; then stage_network; fi
-enable_remote_desktop
+enable_desktop_sharing
 sudo ufw allow from "$viewer" to any port 3389 proto tcp
 echo "Settings staged. Reboot to apply, then run bash ubuntu-setup.sh --check."
 read -rp "Reboot now? [y/N] " answer
