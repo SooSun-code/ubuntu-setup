@@ -93,14 +93,38 @@ if [[ $mode == full ]]; then
     read -rp "Trusted viewer PC private IPv4 (not this Ubuntu PC, also gets 8093 access): " viewer
     [[ -n $viewer ]] || die "Viewer address required"
 fi
-read -rp "Active Ethernet DEVICE from above (Enter keeps current networking): " dev
-local_ip= mask= gw= dns=
+# Only consider active, NetworkManager-connected wired interfaces.
+devices=$(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status)
+mapfile -t wired < <(awk -F: '$2=="ethernet" && $3=="connected" {print $1}' <<< "$devices")
+dev= local_ip= mask= gw= dns=
+case ${#wired[@]} in
+    0) echo "No active managed Ethernet connection found. Check the cable and NetworkManager."
+       if [[ $mode == network ]]; then exit 1; fi ;;
+    1) dev=${wired[0]}
+       echo "Automatically selected Ethernet device: $dev" ;;
+    *) echo "Multiple active Ethernet devices:"
+       for i in "${!wired[@]}"; do
+           printf '%d) %s  ' "$((i+1))" "${wired[i]}"
+           ip -o -4 addr show dev "${wired[i]}" | awk '{printf "%s ",$4} END {print ""}'
+       done
+       while true; do
+           read -rp "Select device NUMBER (Enter keeps current networking): " choice
+           [[ -n $choice ]] || break
+           if [[ $choice =~ ^[1-9][0-9]{0,4}$ ]] && (( choice <= ${#wired[@]} )); then
+               dev=${wired[choice-1]}
+               break
+           fi
+           echo "Enter a listed number. The IP address comes next."
+       done ;;
+esac
 if [[ -n $dev ]]; then
-    [[ $dev =~ ^[a-zA-Z0-9_.-]+$ && $(nmcli -g GENERAL.TYPE device show "$dev") == ethernet ]] || die "Select active Ethernet"
+    read -rp "New local IPv4 for $dev (e.g. 192.168.1.223, Enter keeps current networking): " local_ip
+    if [[ -z $local_ip ]]; then dev=; fi
+fi
+if [[ -n $dev ]]; then
     uuid=$(nmcli -t -f UUID,DEVICE connection show --active | awk -F: -v d="$dev" '$2 == d {print $1}')
     [[ $uuid =~ ^[a-fA-F0-9-]{36}$ ]] || die "No active profile"
     [[ $(LC_ALL=C nmcli -g ipv4.never-default connection show uuid "$uuid") != yes ]] || die "This profile forbids a default gateway. Select the primary Ethernet device."
-    read -rp "Local IPv4 for this Ubuntu PC (e.g. 192.168.1.223): " local_ip
     read -rp "Subnet mask or prefix (e.g. 255.255.255.0, 24 or /24): " mask
     read -rp "Default gateway IPv4 (e.g. 192.168.1.1): " gw
     read -rp "DNS server IPv4 (Enter uses gateway if it provides DNS): " dns
