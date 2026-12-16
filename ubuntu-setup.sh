@@ -58,6 +58,8 @@ check(){
     check_display
     sudo ufw status verbose
     systemctl --user status "$unit" --no-pager || true
+    echo "GNOME RDP enabled, service and listener:"
+    rdp_check || echo "RDP listener or service unavailable."
     sudo ss -ltnp '( sport = :5900 or sport = :8093 )'
     echo "Session: $XDG_SESSION_TYPE. Expect x11 and x11vnc on 5900 after reboot."
     echo "8093 needs the web application running separately."
@@ -123,14 +125,84 @@ else:
     sys.exit("Could not verify that the Sharing switch turned on.")
 SHARING_PY
 }
+# Ubuntu 22.04 GNOME 42 shares the logged-in desktop over RDP.
+# Keep the GNOME VNC backend separate from the existing x11vnc server.
+rdp_check(){
+    gsettings get org.gnome.desktop.remote-desktop.rdp enable
+    systemctl --user is-active gnome-remote-desktop.service
+    ss -H -ltnp 'sport = :3389' | grep -F 'gnome-remote'
+}
+enable_remote_desktop(){
+    local schema=org.gnome.desktop.remote-desktop.rdp dir cert key control
+    dir="$HOME/.local/share/gnome-remote-desktop"
+    cert=$(gsettings get "$schema" tls-cert | tr -d "'")
+    key=$(gsettings get "$schema" tls-key | tr -d "'")
+    if [[ -z $cert && -z $key ]]; then
+        mkdir -p "$dir"
+        dir=$(mktemp -d "$dir/ubuntu-setup-XXXXXXXX")
+        key="$dir/rdp.key"
+        cert="$dir/rdp.crt"
+        openssl req -x509 -newkey rsa:3072 -nodes -days 825 -sha256 \
+            -subj "/CN=$(hostname -s)" -keyout "$key" -out "$cert"
+        chmod 600 "$key"
+    fi
+    [[ -r $key && -r $cert ]] || die "Existing RDP certificate or key missing. Check Settings > Sharing > Remote Desktop."
+    openssl x509 -in "$cert" -noout -checkend 0 -fingerprint -sha256
+    echo "RDP shares your logged-in GNOME session. Unlock the login keyring if prompted."
+    read -rp "Allow RDP keyboard and mouse control? [y/N, default view only] " control
+    # Match GNOME 42's libsecret schema without passing passwords on the command line.
+    /usr/bin/python3 - "$me" <<'RDP_LOGIN'
+import getpass, sys, gi
+gi.require_version("Secret", "1")
+from gi.repository import GLib, Secret
+schema = Secret.Schema.new("org.gnome.RemoteDesktop.RdpCredentials",
+                           Secret.SchemaFlags.NONE,
+                           {"credentials": Secret.SchemaAttributeType.STRING})
+if Secret.password_lookup_sync(schema, {}, None):
+    print("Keeping existing GNOME RDP credentials.")
+else:
+    user = sys.argv[1]
+    print("RDP username:", user)
+    with open("/dev/tty", "w") as tty:
+        pw = getpass.getpass("New unique RDP password (12+ characters): ", stream=tty)
+        if len(pw) < 12 or pw != getpass.getpass("Confirm RDP password: ", stream=tty):
+            sys.exit("Password too short or confirmation did not match.")
+    data = GLib.Variant("a{sv}", {"username": GLib.Variant("s",user),
+                                   "password": GLib.Variant("s",pw)}).print_(True)
+    if not Secret.password_store_sync(schema, {}, Secret.COLLECTION_DEFAULT,
+                                      "GNOME Remote Desktop RDP credentials", data, None):
+        sys.exit("Could not store RDP credentials.")
+RDP_LOGIN
+    gsettings set "$schema" tls-key "$key"
+    gsettings set "$schema" tls-cert "$cert"
+    if [[ $control == [yY] ]]; then
+        gsettings set "$schema" view-only false
+    else
+        gsettings set "$schema" view-only true
+    fi
+    gsettings set "$schema" enable true
+    systemctl --user daemon-reload
+    systemctl --user enable --now gnome-remote-desktop.service
+    [[ $(gsettings get "$schema" enable) == true ]] || die "GNOME rejected the Remote Desktop setting."
+    echo "GNOME Remote Desktop enabled. Checking the RDP listener..."
+    for attempt in {1..10}; do
+        if rdp_check >/dev/null; then
+            echo "GNOME RDP is listening on TCP 3389."
+            return 0
+        fi
+        sleep 1
+    done
+    echo "RDP listener unverified. Check after login with --check and unlock the keyring if needed." >&2
+}
 mode=full
 case ${1:-} in
+    --remote-desktop-only) mode=rdp;;
     --sharing-only) enable_sharing_panel || die "Open Settings > Sharing and turn on the top switch manually."; exit;;
     --network-only) mode=network;;
     --no-sleep) disable_sleep; exit;;
     --check) check; exit;;
     '') ;;
-    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only|--sharing-only]";;
+    *) die "Usage: bash ubuntu-setup.sh [--check|--no-sleep|--network-only|--sharing-only|--remote-desktop-only]";;
 esac
 exec </dev/tty
 trap 'echo "Stopped at line $LINENO. Earlier changes may remain." >&2' ERR
@@ -148,52 +220,57 @@ stage_network(){
 ip -br -4 addr
 nmcli -f NAME,UUID,DEVICE connection show --active
 viewer=
-if [[ $mode == full ]]; then
+if [[ $mode == rdp ]]; then
+    read -rp "Trusted Windows viewer PC private IPv4 (not this Ubuntu PC): " viewer
+    [[ -n $viewer ]] || die "Viewer address required"
+elif [[ $mode == full ]]; then
     [[ -f $conf ]] || die "GDM configuration missing"
     read -rp "New computer name (Enter keeps current): " name
     [[ -z $name || $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "Invalid hostname"
     read -rp "Trusted viewer PC private IPv4 (not this Ubuntu PC, also gets 8093 access): " viewer
     [[ -n $viewer ]] || die "Viewer address required"
 fi
-# Only consider active, NetworkManager-connected wired interfaces.
-devices=$(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status)
-mapfile -t wired < <(awk -F: '$2=="ethernet" && $3=="connected" {print $1}' <<< "$devices")
 dev= local_ip= mask= gw= dns=
-case ${#wired[@]} in
-    0) echo "No active managed Ethernet connection found. Check the cable and NetworkManager."
-       if [[ $mode == network ]]; then exit 1; fi ;;
-    1) dev=${wired[0]}
-       echo "Automatically selected Ethernet device: $dev" ;;
-    *) echo "Multiple active Ethernet devices:"
-       for i in "${!wired[@]}"; do
-           printf '%d) %s  ' "$((i+1))" "${wired[i]}"
-           ip -o -4 addr show dev "${wired[i]}" | awk '{printf "%s ",$4} END {print ""}'
-       done
-       while true; do
-           read -rp "Select device NUMBER (Enter keeps current networking): " choice
-           [[ -n $choice ]] || break
-           if [[ $choice =~ ^[1-9][0-9]{0,4}$ ]] && (( choice <= ${#wired[@]} )); then
-               dev=${wired[choice-1]}
-               break
-           fi
-           echo "Enter a listed number. The IP address comes next."
-       done ;;
-esac
-if [[ -n $dev ]]; then
-    read -rp "New local IPv4 for $dev (e.g. 192.168.1.223, Enter keeps current networking): " local_ip
-    if [[ -z $local_ip ]]; then dev=; fi
-fi
-if [[ -n $dev ]]; then
-    uuid=$(nmcli -t -f UUID,DEVICE connection show --active | awk -F: -v d="$dev" '$2 == d {print $1}')
-    [[ $uuid =~ ^[a-fA-F0-9-]{36}$ ]] || die "No active profile"
-    [[ $(LC_ALL=C nmcli -g ipv4.never-default connection show uuid "$uuid") != yes ]] || die "This profile forbids a default gateway. Select the primary Ethernet device."
-    read -rp "Subnet mask or prefix (e.g. 255.255.255.0, 24 or /24): " mask
-    read -rp "Default gateway IPv4 (e.g. 192.168.1.1): " gw
-    read -rp "DNS server IPv4 (Enter uses gateway if it provides DNS): " dns
-    dns=${dns:-$gw}
-elif [[ $mode == network ]]; then
-    echo "Network unchanged."
-    exit 0
+if [[ $mode != rdp ]]; then
+    # Only consider active, NetworkManager-connected wired interfaces.
+    devices=$(LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device status)
+    mapfile -t wired < <(awk -F: '$2=="ethernet" && $3=="connected" {print $1}' <<< "$devices")
+    case ${#wired[@]} in
+        0) echo "No active managed Ethernet connection found. Check the cable and NetworkManager."
+           if [[ $mode == network ]]; then exit 1; fi ;;
+        1) dev=${wired[0]}
+           echo "Automatically selected Ethernet device: $dev" ;;
+        *) echo "Multiple active Ethernet devices:"
+           for i in "${!wired[@]}"; do
+               printf '%d) %s  ' "$((i+1))" "${wired[i]}"
+               ip -o -4 addr show dev "${wired[i]}" | awk '{printf "%s ",$4} END {print ""}'
+           done
+           while true; do
+               read -rp "Select device NUMBER (Enter keeps current networking): " choice
+               [[ -n $choice ]] || break
+               if [[ $choice =~ ^[1-9][0-9]{0,4}$ ]] && (( choice <= ${#wired[@]} )); then
+                   dev=${wired[choice-1]}
+                   break
+               fi
+               echo "Enter a listed number. The IP address comes next."
+           done ;;
+    esac
+    if [[ -n $dev ]]; then
+        read -rp "New local IPv4 for $dev (e.g. 192.168.1.223, Enter keeps current networking): " local_ip
+        if [[ -z $local_ip ]]; then dev=; fi
+    fi
+    if [[ -n $dev ]]; then
+        uuid=$(nmcli -t -f UUID,DEVICE connection show --active | awk -F: -v d="$dev" '$2 == d {print $1}')
+        [[ $uuid =~ ^[a-fA-F0-9-]{36}$ ]] || die "No active profile"
+        [[ $(LC_ALL=C nmcli -g ipv4.never-default connection show uuid "$uuid") != yes ]] || die "This profile forbids a default gateway. Select the primary Ethernet device."
+        read -rp "Subnet mask or prefix (e.g. 255.255.255.0, 24 or /24): " mask
+        read -rp "Default gateway IPv4 (e.g. 192.168.1.1): " gw
+        read -rp "DNS server IPv4 (Enter uses gateway if it provides DNS): " dns
+        dns=${dns:-$gw}
+    elif [[ $mode == network ]]; then
+        echo "Network unchanged."
+        exit 0
+    fi
 fi
 addr=$(python3 - "$viewer" "$dev" "$local_ip" "$mask" "$gw" "$dns" <<'PY'
 import ipaddress as ip, sys
@@ -237,14 +314,28 @@ if [[ $mode == network ]]; then
     stage_network
     exit 0
 fi
+if [[ $mode == rdp ]]; then
+    echo "Enable GNOME RDP and add a UFW rule for $viewer on TCP 3389. Existing rules remain."
+    firewall=$(sudo env LC_ALL=C ufw status verbose)
+    echo "$firewall"
+    [[ $firewall == "Status: active"* ]] || die "UFW inactive. Configure an active firewall before enabling RDP for a single viewer."
+    read -rp "Type APPLY to continue: " ok
+    [[ $ok == APPLY ]] || exit 0
+    sudo apt-get update
+    sudo apt-get install -y gnome-remote-desktop openssl gir1.2-secret-1
+    enable_remote_desktop
+    sudo ufw allow from "$viewer" to any port 3389 proto tcp
+    exit 0
+fi
 sudo -v
 sudo apt-get update
-sudo apt-get install -y x11vnc ufw systemd-timesyncd python3-pyatspi
+sudo apt-get install -y x11vnc ufw systemd-timesyncd python3-pyatspi gnome-remote-desktop openssl gir1.2-secret-1
 sudo ufw status verbose
 sudo ss -ltnp
 echo "Will auto-login $me, disable idle locking and system-wide sleep (AC and battery), switch to Xorg,"
 echo "disable GNOME VNC if present, and enable UFW. Existing firewall rules remain."
 echo "Other inbound services including SSH may be blocked. Use a physically secure PC."
+echo "GNOME RDP will also be enabled on TCP 3389 for the trusted viewer."
 echo "VNC is unencrypted. Use an isolated trusted network. Viewer: $viewer"
 echo "Hostname: ${name:-unchanged}. Static IP: ${addr:-unchanged}"
 read -rp "Also allow SSH TCP 22 from this viewer? [y/N] " ssh
@@ -314,7 +405,8 @@ EOF
 systemctl --user daemon-reload
 systemctl --user enable "$unit"
 if [[ -n $dev ]]; then stage_network; fi
-enable_sharing_panel || echo "Sharing switch unverified. Open Settings > Sharing and check the top switch." >&2
+enable_remote_desktop
+sudo ufw allow from "$viewer" to any port 3389 proto tcp
 echo "Settings staged. Reboot to apply, then run bash ubuntu-setup.sh --check."
 read -rp "Reboot now? [y/N] " answer
 if [[ $answer == [yY] ]]; then sudo systemctl reboot; fi
