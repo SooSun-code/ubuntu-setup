@@ -1,6 +1,8 @@
 # ubuntu-setup
 Ubuntu 22.04 Automatic Setup and Permanent VNC
 
+[Set a static IP address](#set-a-static-ip-address) · [Install OpenSSH Server](#install-openssh-server-on-ubuntu)
+
 ## Install OpenSSH Server on Ubuntu
 
 > [!WARNING]
@@ -41,3 +43,22 @@ Use the Ubuntu username and a reachable IP address printed by the installer. Rep
 ```bash
 ssh YOUR_USERNAME@SERVER_IP
 ```
+
+
+## Set a static IP address
+
+Run this on the Ubuntu desktop with **Ethernet connected on `enp3s0`**. Changing the IP can disconnect remote sessions. The script requires NetworkManager, `wget`, Internet access and sudo privileges.
+
+1. Press **Ctrl + Alt + T** on the Ubuntu PC.
+2. Click the **Copy** icon at the top right of the command below. Paste into Terminal with **Ctrl + Shift + V** and press **Enter**.
+
+```bash
+script=$(wget -qO- https://raw.githubusercontent.com/SooSun-code/ubuntu-setup/093281bee9ce168dbc073a1df19ba453a0d745bd/set-ip.sh) && bash -c "$script"
+```
+
+3. Enter an **unused** address from `192.168.1.2` through `192.168.1.254`, or press **Enter** to use `192.168.1.223` if available. Enter your sudo password when prompted.
+4. Check that you can reach the network. Type **yes** and press **Enter** within **60 seconds** to keep the change. Press **Enter** without typing or let the timer expire to restore the previous profile.
+
+The script creates a new Ethernet profile with subnet mask `255.255.255.0` (/24), gateway `192.168.1.1` and DNS server `8.8.8.8`. Only use it on a network that matches these settings. After confirmation, save the restore command printed in Terminal in case you need to switch back later.
+
+[Review the exact IP script](https://github.com/SooSun-code/ubuntu-setup/blob/093281bee9ce168dbc073a1df19ba453a0d745bd/set-ip.sh)
