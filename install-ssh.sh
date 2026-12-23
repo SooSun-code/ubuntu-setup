@@ -1,99 +1,98 @@
 #!/usr/bin/env bash
-# Console-only Ubuntu test. Usage: sudo bash install-ssh.sh CLIENT_IPV4
-# No boot listener. Persistent masks protect package installation and reboot.
-# The independent nftables guard stays until reboot, even on failure.
+# Usage from a local console: sudo bash install-ssh.sh --allow-any-source
+#
+# WARNING: Persistent SSH on TCP/22 on all available interfaces. Any host
+# with a route to this PC, potentially including the public Internet over
+# IPv4 or IPv6, can attempt login. No client IP allowlist or time limit.
+# Use a non-root account with a strong password or an authorized SSH key.
+# Ubuntu's authentication policy still applies. Password login is not forced.
+#
+# Requires a fresh Ubuntu system with systemd, sudo/root, apt repository
+# access, iproute2 (ss), a free port 22 and no previous server or unit masks.
+# Do not use to migrate the restricted test install or a customized server.
+# If UFW is active, add a persistent any-source TCP/22 allow rule. Inactive
+# UFW stays off. Existing earlier denies, other firewalls, NAT, cloud rules
+# and routing can still block connections. No router settings are changed.
+# On failure inspect SSH units, configuration and UFW before retrying.
+# Package changes, protective masks or firewall rules may remain.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 die() { echo "Stopped: $*" >&2; exit 1; }
 
+[[ $# == 1 && $1 == --allow-any-source ]] ||
+    die "To expose persistent SSH to all reachable sources, pass --allow-any-source."
 (( EUID == 0 )) || die "Run with sudo from the local console."
 . /etc/os-release
-[[ $ID == ubuntu && -d /run/systemd/system ]] || die "Requires Ubuntu with systemd."
-[[ -z ${SSH_CONNECTION:-} ]] || die "Use the local console."
-command -v ufw >/dev/null || die "UFW is required."
-status=$(ufw status verbose) || die "Cannot inspect UFW."
-[[ $status == 'Status: active'$'\n'* ]] || die "UFW is inactive. No changes made."
-(( $# == 1 )) || die "Supply exactly one trusted client IPv4 address."
-client=$1
-python3 - "$client" <<'PY' || die "Expected one unicast IPv4 address, without a subnet."
-import ipaddress, sys
-a = ipaddress.IPv4Address(sys.argv[1])
-if str(a) != sys.argv[1] or a.is_loopback or a.is_multicast or a.is_reserved or int(a) < 2**24:
-    sys.exit(1)
-PY
+[[ $ID == ubuntu && -d /run/systemd/system ]] || die "Ubuntu with systemd required."
+echo "WARNING: All reachable IPv4 and IPv6 clients may attempt SSH login on TCP/22, including after reboot."
 
-check_ufw() {
-    local report
-    report=$(ufw status verbose) || die "Cannot read UFW."
-    # Intentionally refuse extra rules, comments and unfamiliar formats.
-    awk -v ip="$client" '
-        NR == 1 && $0 == "Status: active" { active=1; next }
-        /^Default: deny \(incoming\),/ { deny=1; next }
-        /^Logging: / || /^New profiles: / || !NF { next }
-        $1=="To" && $2=="Action" && $3=="From" && NF==3 { next }
-        $1=="--" && $2=="------" && $3=="----" && NF==3 { next }
-        $1=="22/tcp" && $2=="ALLOW" && $3=="IN" && $4==ip && NF==4 { rules++; next }
-        { bad=1 }
-        END { exit !(active && deny && rules==1 && !bad) }
-    ' <<< "$report" || die "Require active UFW, default deny incoming and only 22/tcp ALLOW IN from $client."
-}
-check_ufw
-for cmd in nft ss timeout systemctl apt-get dpkg-query; do
+for cmd in ss systemctl apt-get dpkg-query; do
     command -v "$cmd" >/dev/null || die "Missing prerequisite: $cmd"
 done
-no_listener() {
-    local sockets
-    sockets=$(ss -H -ltn 'sport = :22') || die "Cannot check TCP port 22."
-    [[ -z $sockets ]] || die "TCP port 22 is already in use."
+free_port() {
+    local listeners
+    listeners=$(ss -H -ltn 'sport = :22') || die "Cannot inspect TCP/22."
+    [[ -z $listeners ]] || die "Port 22 already has a listener."
 }
-no_listener
-packages=$(dpkg-query -W -f='${Package} ${db:Status-Status}\n') || die "Cannot inspect packages."
-if grep -q '^openssh-server ' <<< "$packages"; then
-    die "Fresh installation only. Found an existing OpenSSH server package record."
+free_port
+packages=$(dpkg-query -W -f='${Package}\n')
+if grep -Fxq openssh-server <<< "$packages"; then
+    die "Existing openssh-server package record. Use a fresh install."
 fi
-[[ ! -e /etc/ssh/sshd_config && ! -e /usr/sbin/sshd ]] || die "Existing SSH server files."
+[[ ! -e /usr/sbin/sshd && ! -e /etc/ssh/sshd_config ]] || die "Existing SSH server files."
+policy=/etc/ssh/sshd_config.d/00-ubuntu-setup.conf
+[[ ! -e $policy && ! -L $policy ]] || die "Existing $policy."
 for unit in ssh.socket ssh.service; do
-    state=$(systemctl show -p LoadState --value "$unit") || die "Cannot inspect $unit."
-    [[ $state == not-found ]] || die "Existing unit: $unit ($state)."
+    state=$(systemctl show -p LoadState --value "$unit") || [[ $state == not-found ]] || die "Cannot inspect $unit."
+    [[ $state == not-found ]] || die "Existing $unit ($state)."
 done
 
-# A separate base chain drops disallowed traffic even if other UFW rules
-# or custom before.rules would accept it. Create atomically, never reuse.
-nft -f - <<EOF
-create table inet ssh_install_guard
-add chain inet ssh_install_guard inbound { type filter hook input priority -10; policy accept; }
-add rule inet ssh_install_guard inbound meta nfproto ipv6 tcp dport 22 drop
-add rule inet ssh_install_guard inbound ip saddr != $client tcp dport 22 drop
-EOF
-guard=$(nft -n list table inet ssh_install_guard)
-[[ -n $guard && $guard == *"hook input"* && $guard == *"$client"* && $guard == *"drop"* ]] || die "Cannot confirm guard."
-echo "Guard installed until reboot. SSH service and socket will remain masked."
+# Install only while both activation paths are blocked. Keep the masks
+# across reboot if interrupted before the configuration passes validation.
+check_masks() {
+    local unit state
+    for unit in ssh.socket ssh.service; do
+        state=$(systemctl show -p LoadState --value "$unit")
+        [[ $state == masked ]] || die "Cannot verify mask for $unit."
+    done
+    free_port
+}
+apt-get update
 systemctl mask ssh.socket ssh.service
 systemctl daemon-reload
-verify() {
-    local current unit state
-    current=$(nft -n list table inet ssh_install_guard) || die "Guard missing."
-    [[ $current == "$guard" ]] || die "Guard changed."
-    check_ufw
-    for unit in ssh.socket ssh.service; do
-        state=$(systemctl show -p LoadState --value "$unit") || die "Cannot verify $unit."
-        [[ $state == masked ]] || die "$unit is not masked."
-    done
-    no_listener
-}
-verify
-apt-get update
-verify
+check_masks
 apt-get install -y openssh-server
 systemctl daemon-reload
-verify
+check_masks
 
-# Use the distribution config but reject extra listening addresses/ports.
-install -d -m 0755 -o root -g root /run/sshd
-args=(-4 -p 22 -o PermitRootLogin=no -o DisableForwarding=yes)
-/usr/sbin/sshd -t "${args[@]}"
-config=$(/usr/sbin/sshd -T "${args[@]}")
-[[ $(grep '^listenaddress ' <<< "$config") == 'listenaddress 0.0.0.0:22' ]] || die "Unexpected listener configuration."
-verify
-echo "Starting a foreground SSH test for $client only. Stop with Ctrl+C or wait 15 minutes."
-exec timeout 15m /usr/sbin/sshd -D -e "${args[@]}"
+install -d -m 0755 -o root -g root /run/sshd /etc/ssh/sshd_config.d
+( set -C; printf '%s\n' 'PermitEmptyPasswords no' 'PermitRootLogin no' > "$policy" )
+/usr/sbin/sshd -t
+config=$(/usr/sbin/sshd -T)
+for setting in 'permitemptypasswords no' 'permitrootlogin no' 'addressfamily any' 'port 22'; do
+    grep -Fxq "$setting" <<< "$config" || die "Expected SSH setting: $setting"
+done
+
+if command -v ufw >/dev/null; then
+    status=$(ufw status)
+    case "$status" in
+        'Status: active'*) ufw allow 22/tcp ;;
+        'Status: inactive') echo "UFW remains inactive. No UFW protection." ;;
+        *) die "Cannot determine UFW state." ;;
+    esac
+else
+    echo "UFW not installed. No UFW rule added."
+fi
+
+check_masks
+systemctl unmask ssh.socket ssh.service
+systemctl daemon-reload
+systemctl enable --now ssh.service
+systemctl is-enabled --quiet ssh.service
+systemctl is-active --quiet ssh.service
+listeners=$(ss -H -ltn 'sport = :22')
+[[ -n $listeners ]] || die "No TCP/22 listener. Inspect ssh.service and ssh.socket."
+echo "SSH enabled at boot. Local listeners:"
+printf '%s\n' "$listeners"
+echo "From another computer: ssh YOUR_USERNAME@SERVER_IP"
+hostname -I
