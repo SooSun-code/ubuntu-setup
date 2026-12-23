@@ -10,7 +10,7 @@
 # Requires a fresh Ubuntu system with systemd, sudo/root, apt repository
 # access, iproute2 (ss), a free port 22 and no previous server or unit masks.
 # Do not use to migrate the restricted test install or a customized server.
-# If UFW is active, add a persistent any-source TCP/22 allow rule. Inactive
+# If UFW is installed, add a persistent any-source TCP/22 allow rule. Inactive
 # UFW stays off. Existing earlier denies, other firewalls, NAT, cloud rules
 # and routing can still block connections. No router settings are changed.
 # On failure inspect SSH units, configuration and UFW before retrying.
@@ -57,6 +57,7 @@ check_masks() {
     done
     free_port
 }
+echo "[1/3] Install OpenSSH Server and check its configuration"
 apt-get update
 systemctl mask ssh.socket ssh.service
 systemctl daemon-reload
@@ -73,26 +74,40 @@ for setting in 'permitemptypasswords no' 'permitrootlogin no' 'addressfamily any
     grep -Fxq "$setting" <<< "$config" || die "Expected SSH setting: $setting"
 done
 
+echo "[2/3] Allow SSH through the firewall"
 if command -v ufw >/dev/null; then
-    status=$(ufw status)
+    # Save the rule even on a fresh PC where UFW is disabled.
+    # Do not enable UFW or change the priority of existing firewall rules.
+    ufw allow 22/tcp || die "Could not add the UFW rule for TCP/22."
+    status=$(ufw status verbose) || die "Cannot read UFW status."
     case "$status" in
-        'Status: active'*) ufw allow 22/tcp ;;
-        'Status: inactive') echo "UFW remains inactive. No UFW protection." ;;
+        'Status: active'*)
+            printf '%s\n' "$status"
+            grep -Eq '^22/tcp[[:space:]]+ALLOW[[:space:]]+IN[[:space:]]+Anywhere([[:space:]]|$)' <<< "$status" ||
+                die "Could not confirm an active UFW allow rule for TCP/22."
+            echo "UFW reports an allow rule for TCP/22. Earlier deny rules may still apply."
+            ;;
+        'Status: inactive')
+            echo "UFW is inactive. TCP/22 rule saved for future use. UFW remains off."
+            ufw show added
+            ;;
         *) die "Cannot determine UFW state." ;;
     esac
 else
-    echo "UFW not installed. No UFW rule added."
+    echo "UFW not installed. No firewall changes made. Check any other firewall for TCP/22."
 fi
 
+echo "[3/3] Verify and enable the SSH service"
 check_masks
 systemctl unmask ssh.socket ssh.service
 systemctl daemon-reload
-systemctl enable --now ssh.service
-systemctl is-enabled --quiet ssh.service
-systemctl is-active --quiet ssh.service
+systemctl enable --now ssh.service || die "Cannot enable or start SSH. Check journalctl -u ssh.service."
+systemctl is-enabled --quiet ssh.service || die "SSH is not enabled at boot."
+systemctl is-active --quiet ssh.service || die "SSH is not active."
+systemctl --no-pager --lines=0 status ssh.service
 listeners=$(ss -H -ltn 'sport = :22')
 [[ -n $listeners ]] || die "No TCP/22 listener. Inspect ssh.service and ssh.socket."
-echo "SSH enabled at boot. Local listeners:"
+echo "Verified locally: SSH is active, enabled at boot and listening on TCP/22."
 printf '%s\n' "$listeners"
-echo "From another computer: ssh YOUR_USERNAME@SERVER_IP"
+echo "Test from another computer: ssh YOUR_USERNAME@SERVER_IP"
 hostname -I
